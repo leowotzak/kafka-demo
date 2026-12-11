@@ -24,11 +24,32 @@ services:
 
       # Start consumer groups right away instead of waiting 3s for more members.
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+      # Topics are created on purpose by kafka-init, never by accident on first use.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
       interval: 5s
       timeout: 10s
       retries: 20
+
+  # One-off job: creates the project's topics, then exits.
+  kafka-init:
+    image: apache/kafka:4.1.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        # 6 partitions: up to 6 consumers in a group can share the work.
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
+          --create --if-not-exists --topic wiki.edits.raw \
+          --partitions 6 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
+          --describe --topic wiki.edits.raw
+    restart: "no"
 
   kafka-ui:
     image: ghcr.io/kafbat/kafka-ui:latest
