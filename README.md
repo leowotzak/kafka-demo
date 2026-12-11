@@ -4,7 +4,7 @@ A real-time pipeline that streams live Wikipedia edits through Kafka, built in G
 
 ## Local Kafka
 
-`docker-compose.yml` runs a single Kafka 4.1 node plus [Kafka UI](https://github.com/kafbat/kafka-ui):
+`docker-compose.yml` runs a single Kafka 4.1 node, [Kafka UI](https://github.com/kafbat/kafka-ui), and a one-off job that creates the `wiki.edits.raw` topic:
 
 ```sh
 docker compose up -d       # Kafka on localhost:9092, Kafka UI at http://localhost:8080
@@ -45,7 +45,7 @@ The Watermill message ID (stored in the `_watermill_message_uuid` header) is the
 `server_name` (the wiki) and `type` (edit, new, log, categorize) are sent as headers, so consumers can filter or route without parsing the JSON.
 
 ### Synchronous publishing, for now
-Watermill's Kafka publisher waits for the broker to confirm each message before the next is read from the stream. A `nil` error means the edit is stored, and a failed publish stops the producer instead of silently dropping events. The cost is one round trip per message and no batching. That's fine against a local broker at ~30–40 events/s, but it would fall behind on a slow network.
+Watermill's Kafka publisher waits for the broker to confirm each message before the next is read from the stream. A `nil` error means the edit is stored, and a failed publish stops the producer instead of silently dropping events. The cost is one round trip per message and no batching. That's fine against a local broker, but it would fall behind on a slow network.
 
 ## Known gaps (next steps)
 - Record timestamps are publish time, not the edit's time. The producer isn't idempotent and doesn't compress.
