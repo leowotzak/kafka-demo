@@ -1,0 +1,16 @@
+# Binaries
+bin/
+*.exe
+*.test
+*.out
+
+# Local env / secrets
+.env
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Personal notes
+PLAN.md
