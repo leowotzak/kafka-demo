@@ -1,16 +1,24 @@
-// Command producer reads live Wikipedia edits. For now it prints them;
-// later steps will publish them to Kafka.
+// Command producer reads live Wikipedia edits and publishes them to Kafka.
 package main
 
 import (
 	"context"
-	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/ThreeDotsLabs/watermill"
+	"github.com/ThreeDotsLabs/watermill-kafka/v3/pkg/kafka"
+	"github.com/ThreeDotsLabs/watermill/message"
 
 	"github.com/leowotzak/kafka-demo/internal/wiki"
 )
+
+const topic = "wiki.edits.raw"
 
 func main() {
 	// Cancel the context on Ctrl-C so the stream closes cleanly.
@@ -24,15 +32,56 @@ func main() {
 		userAgent = "kafka-demo/0.1 (https://github.com/leowotzak/kafka-demo)"
 	}
 
-	err := wiki.Stream(ctx, userAgent, func(ev wiki.Event) {
-		bot := ""
-		if ev.Bot {
-			bot = " [bot]"
+	brokers := os.Getenv("KAFKA_BROKERS")
+	if brokers == "" {
+		brokers = "localhost:9092" // the HOST listener from docker-compose.yml
+	}
+
+	publisher, err := kafka.NewPublisher(
+		kafka.PublisherConfig{
+			Brokers:   strings.Split(brokers, ","),
+			Marshaler: kafka.DefaultMarshaler{},
+		},
+		watermill.NewSlogLogger(slog.Default()),
+	)
+	if err != nil {
+		log.Fatalf("create publisher: %v", err)
+	}
+	defer publisher.Close()
+
+	var published atomic.Int64
+	go logProgress(ctx, &published)
+
+	err = wiki.Stream(ctx, userAgent, func(ev wiki.Event, raw []byte) error {
+		// The event's own ID becomes the message ID, so the same edit always
+		// has the same ID, even if it's ever published twice.
+		msg := message.NewMessage(ev.Meta.ID, raw)
+		msg.Metadata.Set("server_name", ev.ServerName)
+		msg.Metadata.Set("type", ev.Type)
+
+		// Publish blocks until Kafka confirms it stored the message.
+		if err := publisher.Publish(topic, msg); err != nil {
+			return err
 		}
-		fmt.Printf("%s  %-22s %-10s %s (%s%s)\n",
-			ev.Meta.DT.Format("15:04:05"), ev.ServerName, ev.Type, ev.Title, ev.User, bot)
+		published.Add(1)
+		return nil
 	})
 	if err != nil && ctx.Err() == nil {
 		log.Fatal(err)
+	}
+	log.Printf("stopped after publishing %d events", published.Load())
+}
+
+// logProgress prints how many events were published every 5 seconds.
+func logProgress(ctx context.Context, published *atomic.Int64) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			log.Printf("published %d events to %s", published.Load(), topic)
+		}
 	}
 }

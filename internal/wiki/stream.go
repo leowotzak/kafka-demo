@@ -13,8 +13,12 @@ import (
 const StreamURL = "https://stream.wikimedia.org/v2/stream/recentchange"
 
 // Stream connects to the recent-changes stream and calls handle for every
-// real (non-canary) event, until ctx is cancelled or the connection drops.
-func Stream(ctx context.Context, userAgent string, handle func(Event)) error {
+// real (non-canary) event, until ctx is cancelled, the connection drops, or
+// handle returns an error.
+//
+// handle gets both the decoded event and its original JSON (raw), so callers
+// can forward the full event rather than only the fields Event declares.
+func Stream(ctx context.Context, userAgent string, handle func(ev Event, raw []byte) error) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, StreamURL, nil)
 	if err != nil {
 		return err
@@ -50,15 +54,20 @@ func Stream(ctx context.Context, userAgent string, handle func(Event)) error {
 			continue
 		}
 
+		data := line[len(prefix):]
 		var ev Event
-		if err := json.Unmarshal(line[len(prefix):], &ev); err != nil {
+		if err := json.Unmarshal(data, &ev); err != nil {
 			log.Printf("skipping malformed event: %v", err)
 			continue
 		}
 		if ev.IsCanary() {
 			continue
 		}
-		handle(ev)
+		// data points into the scanner's buffer, which the next Scan
+		// overwrites. Copy it so handle can keep it as long as it needs.
+		if err := handle(ev, bytes.Clone(data)); err != nil {
+			return err
+		}
 	}
 	return scanner.Err()
 }
