@@ -39,8 +39,15 @@ func main() {
 
 	publisher, err := kafka.NewPublisher(
 		kafka.PublisherConfig{
-			Brokers:   strings.Split(brokers, ","),
-			Marshaler: kafka.DefaultMarshaler{},
+			Brokers: strings.Split(brokers, ","),
+			// Key every record by its wiki (e.g. "en.wikipedia.org"). Kafka sends
+			// all records with the same key to the same partition, so each wiki's
+			// edits stay in order.
+			Marshaler: kafka.NewWithPartitioningMarshaler(
+				func(topic string, msg *message.Message) (string, error) {
+					return msg.Metadata.Get("server_name"), nil
+				},
+			),
 		},
 		watermill.NewSlogLogger(slog.Default()),
 	)
@@ -53,6 +60,13 @@ func main() {
 	go logProgress(ctx, &published)
 
 	err = wiki.Stream(ctx, userAgent, func(ev wiki.Event, raw []byte) error {
+		if ev.ServerName == "" {
+			// An empty key still hashes to a partition, so it would quietly
+			// pile unrelated events together. Skip it instead.
+			log.Printf("skipping event %s: no server_name", ev.Meta.ID)
+			return nil
+		}
+
 		// The event's own ID becomes the message ID, so the same edit always
 		// has the same ID, even if it's ever published twice.
 		msg := message.NewMessage(ev.Meta.ID, raw)

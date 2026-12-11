@@ -19,7 +19,7 @@ docker compose down        # stop and wipe all data (nothing is persisted)
 
 ```
 Wikimedia recent-changes stream ──SSE──► cmd/producer ──Watermill──► Kafka topic wiki.edits.raw
-(every edit on every wiki, ~30–40/s)     (Go)                        (one record per edit)
+(every edit on every wiki)               (Go)                        (6 partitions, keyed by wiki)
 ```
 
 `cmd/producer` reads Wikimedia's [EventStreams](https://stream.wikimedia.org/?doc) feed (Server-Sent Events), skips Wikimedia's canary test events, and publishes each edit to Kafka.
@@ -33,6 +33,11 @@ Watch the messages arrive in Kafka UI under **Topics → wiki.edits.raw → Mess
 ### A hand-written producer, not Kafka Connect
 A community SSE source connector could ingest the stream with only configuration. A hand-written producer keeps the producer decisions (key, headers, acknowledgements, batching) explicit in code, which is the point of this project.
 
+### Keyed by wiki, 6 partitions
+Each record's key is its wiki's domain (`en.wikipedia.org`, `www.wikidata.org`, ...). Kafka sends every record with the same key to the same partition, so each wiki's edits stay in order, and a consumer can keep per-wiki state without coordinating with other consumers. The topic has 6 partitions, so up to 6 consumers in a group can share the work.
+
+The trade-off is **hot partitions**: traffic is heavily skewed, and one wiki's edits can't be spread across partitions. In one 30-second sample, a burst on `en.wiktionary.org` put 75% of all records on a single partition. Keying by page title would spread the load better but lose per-wiki ordering; no key at all spreads it evenly but keeps no order.
+
 ### Wikimedia's event ID is the message ID
 The Watermill message ID (stored in the `_watermill_message_uuid` header) is the event's `meta.id`, not a random UUID. If the same edit is ever published twice, both copies carry the same ID, though they get different offsets. Kafka delivers at least once, so duplicates are expected; a stable ID is what lets consumers detect them.
 
@@ -43,7 +48,6 @@ The Watermill message ID (stored in the `_watermill_message_uuid` header) is the
 Watermill's Kafka publisher waits for the broker to confirm each message before the next is read from the stream. A `nil` error means the edit is stored, and a failed publish stops the producer instead of silently dropping events. The cost is one round trip per message and no batching. That's fine against a local broker at ~30–40 events/s, but it would fall behind on a slow network.
 
 ## Known gaps (next steps)
-- The topic is auto-created with Kafka's defaults: **1 partition and no message key**. Next: create it explicitly with more partitions, keyed by wiki domain so each wiki's edits stay in order.
 - Record timestamps are publish time, not the edit's time. The producer isn't idempotent and doesn't compress.
 - No consumer yet.
 - If the Wikimedia connection drops, the producer exits instead of reconnecting.
