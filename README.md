@@ -20,6 +20,9 @@ docker compose down        # stop and wipe all data (nothing is persisted)
 ```
 Wikimedia recent-changes stream ──SSE──► cmd/producer ──Watermill──► Kafka topic wiki.edits.raw
 (every edit on every wiki)               (Go)                        (6 partitions, keyed by wiki)
+                                                                                  │
+                                                                                  ▼
+                                                                     cmd/consumer × N (one consumer group)
 ```
 
 `cmd/producer` reads Wikimedia's [EventStreams](https://stream.wikimedia.org/?doc) feed (Server-Sent Events), skips Wikimedia's canary test events, and publishes each edit to Kafka.
@@ -27,6 +30,8 @@ Wikimedia recent-changes stream ──SSE──► cmd/producer ──Watermill�
 With Kafka running (see above), start it with `go run ./cmd/producer`. It logs a published count every 5 seconds; Ctrl-C stops it.
 
 Watch the messages arrive in Kafka UI under **Topics → wiki.edits.raw → Messages**.
+
+`cmd/consumer` reads the edits back as part of a consumer group and prints them. Run `go run ./cmd/consumer` in several terminals and Kafka splits the 6 partitions between them; stop one and its partitions move to the others. Add `-delay 200ms` to simulate slow processing and watch the lag grow in Kafka UI under **Consumers**.
 
 ## Design decisions
 
@@ -47,7 +52,10 @@ The Watermill message ID (stored in the `_watermill_message_uuid` header) is the
 ### Synchronous publishing, for now
 Watermill's Kafka publisher waits for the broker to confirm each message before the next is read from the stream. A `nil` error means the edit is stored, and a failed publish stops the producer instead of silently dropping events. The cost is one round trip per message and no batching. That's fine against a local broker, but it would fall behind on a slow network.
 
+### At-least-once consumption
+The consumer acknowledges a record only after handling it, so a crash can repeat records but not lose them. Acknowledged offsets are committed once a second, which sets how much is repeated: in one test, killing a consumer that had handled 58 records meant 5 were handled again after a restart, and none were missed. Anything that stores results therefore has to tolerate duplicates.
+
 ## Known gaps (next steps)
 - Record timestamps are publish time, not the edit's time. The producer isn't idempotent and doesn't compress.
-- No consumer yet.
+- The consumer only prints edits, and it skips malformed records instead of keeping them for inspection.
 - If the Wikimedia connection drops, the producer exits instead of reconnecting.
