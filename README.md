@@ -31,7 +31,7 @@ With Kafka running (see above), start it with `go run ./cmd/producer`. It logs a
 
 Watch the messages arrive in Kafka UI under **Topics → wiki.edits.raw → Messages**.
 
-`cmd/consumer` reads the edits back as part of a consumer group and prints them. Run `go run ./cmd/consumer` in several terminals and Kafka splits the 6 partitions between them; stop one and its partitions move to the others. Add `-delay 200ms` to simulate slow processing and watch the lag grow in Kafka UI under **Consumers**.
+`cmd/consumer` reads the edits back as part of a consumer group and prints them. Run `go run ./cmd/consumer` in several terminals and Kafka splits the 6 partitions between them; stop one and its partitions move to the others. Add `-delay 200ms` to simulate slow processing and watch the lag grow in Kafka UI under **Consumers**, or `-fail 0.2` to make 20% of attempts fail and watch them being retried.
 
 ## Design decisions
 
@@ -55,7 +55,13 @@ Watermill's Kafka publisher waits for the broker to confirm each message before 
 ### At-least-once consumption
 The consumer acknowledges a record only after handling it, so a crash can repeat records but not lose them. Acknowledged offsets are committed once a second, which sets how much is repeated: in one test, killing a consumer that had handled 58 records meant 5 were handled again after a restart, and none were missed. Anything that stores results therefore has to tolerate duplicates.
 
+### Retries that keep the order
+The consumer runs on Watermill's Router, with middleware that retries a failed record up to 3 times with exponential backoff and turns panics into ordinary errors, so they're retried too. Each partition has only one record in progress at a time: partitions run in parallel, but a record being retried holds back the ones behind it, so order within a partition is kept. With 20% of attempts failing, a test run handled 3,034 records in order with none missing.
+
+The trade-off is that a record that *always* fails blocks its partition, including other wikis that share it.
+
 ## Known gaps (next steps)
+- A record that keeps failing after its retries is redelivered forever. Next: move it to a dead-letter topic so the partition can continue.
 - Record timestamps are publish time, not the edit's time. The producer isn't idempotent and doesn't compress.
 - The consumer only prints edits, and it skips malformed records instead of keeping them for inspection.
 - If the Wikimedia connection drops, the producer exits instead of reconnecting.
