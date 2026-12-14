@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ThreeDotsLabs/watermill"
@@ -21,8 +22,9 @@ import (
 const topic = "wiki.edits.raw"
 
 func main() {
-	// Cancel the context on Ctrl-C so the stream closes cleanly.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Ctrl-C, or SIGTERM from tools like Docker, closes the stream cleanly.
+	// Publish is synchronous, so a record being sent is finished first.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	// Wikimedia asks clients to identify themselves with a name and a way to
