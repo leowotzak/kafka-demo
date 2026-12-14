@@ -41,7 +41,7 @@ A community SSE source connector could ingest the stream with only configuration
 ### Keyed by wiki, 6 partitions
 Each record's key is its wiki's domain (`en.wikipedia.org`, `www.wikidata.org`, ...). Kafka sends every record with the same key to the same partition, so each wiki's edits stay in order, and a consumer can keep per-wiki state without coordinating with other consumers. The topic has 6 partitions, so up to 6 consumers in a group can share the work.
 
-The trade-off is **hot partitions**: traffic is heavily skewed, and one wiki's edits can't be spread across partitions. In one 30-second sample, a burst on `en.wiktionary.org` put 75% of all records on a single partition. Keying by page title would spread the load better but lose per-wiki ordering; no key at all spreads it evenly but keeps no order.
+The trade-off is **hot partitions**: traffic is heavily skewed, and one wiki's edits can't be spread across partitions. A burst of bot edits on one wiki can send most of the traffic to a single partition, and adding consumers doesn't help. Keying by page title would spread the load better but lose per-wiki ordering; no key at all spreads it evenly but keeps no order.
 
 ### Wikimedia's event ID is the message ID
 The Watermill message ID (stored in the `_watermill_message_uuid` header) is the event's `meta.id`, not a random UUID. If the same edit is ever published twice, both copies carry the same ID, though they get different offsets. Kafka delivers at least once, so duplicates are expected; a stable ID is what lets consumers detect them.
@@ -53,10 +53,10 @@ The Watermill message ID (stored in the `_watermill_message_uuid` header) is the
 Watermill's Kafka publisher waits for the broker to confirm each message before the next is read from the stream. A `nil` error means the edit is stored, and a failed publish stops the producer instead of silently dropping events. The cost is one round trip per message and no batching. That's fine against a local broker, but it would fall behind on a slow network.
 
 ### At-least-once consumption
-The consumer acknowledges a record only after handling it, so a crash can repeat records but not lose them. Acknowledged offsets are committed once a second, which sets how much is repeated: in one test, killing a consumer that had handled 58 records meant 5 were handled again after a restart, and none were missed. Anything that stores results therefore has to tolerate duplicates.
+The consumer acknowledges a record only after handling it, so a crash can repeat records but not lose them. Acknowledged offsets are committed once a second, so a crash repeats at most about the last second of work. Anything that stores results therefore has to tolerate duplicates.
 
 ### Retries that keep the order
-The consumer runs on Watermill's Router, with middleware that retries a failed record up to 3 times with exponential backoff and turns panics into ordinary errors, so they're retried too. Each partition has only one record in progress at a time: partitions run in parallel, but a record being retried holds back the ones behind it, so order within a partition is kept. With 20% of attempts failing, a test run handled 3,034 records in order with none missing.
+The consumer runs on Watermill's Router, with middleware that retries a failed record up to 3 times with exponential backoff and turns panics into ordinary errors, so they're retried too. Each partition has only one record in progress at a time: partitions run in parallel, but a record being retried holds back the ones behind it, so order within a partition is kept.
 
 The trade-off is that a record that *always* fails blocks its partition, including other wikis that share it.
 
