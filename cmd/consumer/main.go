@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -26,7 +28,10 @@ import (
 	"github.com/leowotzak/kafka-demo/internal/wiki"
 )
 
-const topic = "wiki.edits.raw"
+const (
+	topic    = "wiki.edits.raw"
+	dlqTopic = "wiki.edits.dlq"
+)
 
 func main() {
 	group := flag.String("group", "wiki-printer", "consumer group to join")
@@ -64,28 +69,62 @@ func main() {
 	}
 	defer subscriber.Close()
 
+	// Publishes records that can never be processed to the dead-letter topic,
+	// with the same key as the original record.
+	dlqPublisher, err := kafka.NewPublisher(
+		kafka.PublisherConfig{
+			Brokers: strings.Split(brokers, ","),
+			Marshaler: kafka.NewWithPartitioningMarshaler(
+				func(topic string, msg *message.Message) (string, error) {
+					key, _ := kafka.MessageKeyFromCtx(msg.Context())
+					return string(key), nil
+				},
+			),
+		},
+		logger,
+	)
+	if err != nil {
+		log.Fatalf("create dead-letter publisher: %v", err)
+	}
+	defer dlqPublisher.Close()
+
+	// Only permanent errors go to the dead-letter topic. Anything else might
+	// work later (a database might be down), so it's retried and the partition
+	// waits rather than sending every record to the dead-letter topic.
+	deadLetter, err := middleware.PoisonQueueWithFilter(dlqPublisher, dlqTopic, isPermanent)
+	if err != nil {
+		log.Fatalf("create dead-letter middleware: %v", err)
+	}
+
 	router, err := message.NewRouter(message.RouterConfig{}, logger)
 	if err != nil {
 		log.Fatalf("create router: %v", err)
 	}
 
-	// The first middleware is the outermost: Retry wraps Recoverer, which wraps
-	// the handler. Recoverer turns a panic into an error, so Retry sees panics too.
+	// The first middleware is the outermost:
+	//   deadLetter( Retry( Recoverer( handler ) ) )
+	// Recoverer turns a panic into an error, so Retry sees panics too. The
+	// dead-letter middleware only sees an error once Retry has finished with it.
 	router.AddMiddleware(
+		deadLetter,
 		middleware.Retry{
 			MaxRetries:      3,
 			InitialInterval: 100 * time.Millisecond, // then 200ms, then 400ms
 			Multiplier:      2,
 			MaxInterval:     time.Second,
-			Logger:          logger,
+			// Retrying can't fix a permanent error.
+			ShouldRetry: func(params middleware.RetryParams) bool {
+				return !isPermanent(params.Err)
+			},
+			Logger: logger,
 		}.Middleware,
 		middleware.Recoverer,
 	)
 
 	var processed atomic.Int64
 
-	// The router acks the record when the handler returns nil, and nacks it when
-	// the handler returns an error, after Retry has given up.
+	// The router acks the record when the handler returns nil or the record was
+	// dead-lettered, and nacks it when any other error is left over.
 	router.AddConsumerHandler("print-edits", topic, subscriber, func(msg *message.Message) error {
 		if err := simulateWork(msg, *delay, *failRate); err != nil {
 			return err
@@ -111,10 +150,10 @@ func printEdit(msg *message.Message) error {
 
 	var ev wiki.Event
 	if err := json.Unmarshal(msg.Payload, &ev); err != nil {
-		// Retrying can't fix bad JSON, so log it and move on. Returning nil
-		// acks the record.
-		log.Printf("skipping malformed record at partition %d, offset %d: %v", partition, offset, err)
-		return nil
+		return permanent(msg, fmt.Errorf("malformed JSON: %w", err))
+	}
+	if ev.ServerName == "" {
+		return permanent(msg, errors.New("missing server_name"))
 	}
 	fmt.Printf("p%d @%-6d %-22s %s (%s)\n", partition, offset, ev.ServerName, ev.Title, ev.User)
 	return nil
@@ -135,4 +174,26 @@ func simulateWork(msg *message.Message, delay time.Duration, failRate float64) e
 		return fmt.Errorf("simulated failure at p%d @%d", partition, offset)
 	}
 	return nil
+}
+
+// permanentError marks an error that retrying can never fix, such as a
+// malformed record. Only these go to the dead-letter topic.
+type permanentError struct{ err error }
+
+func (e permanentError) Error() string { return e.err.Error() }
+func (e permanentError) Unwrap() error { return e.err }
+
+// permanent marks err as permanent and records where msg came from, so the
+// copy in the dead-letter topic can be traced back to the original.
+func permanent(msg *message.Message, err error) error {
+	partition, _ := kafka.MessagePartitionFromCtx(msg.Context())
+	offset, _ := kafka.MessagePartitionOffsetFromCtx(msg.Context())
+	msg.Metadata.Set("source_partition", strconv.Itoa(int(partition)))
+	msg.Metadata.Set("source_offset", strconv.FormatInt(offset, 10))
+	return permanentError{err}
+}
+
+func isPermanent(err error) bool {
+	var p permanentError
+	return errors.As(err, &p)
 }

@@ -4,7 +4,7 @@ A real-time pipeline that streams live Wikipedia edits through Kafka, built in G
 
 ## Local Kafka
 
-`docker-compose.yml` runs a single Kafka 4.1 node, [Kafka UI](https://github.com/kafbat/kafka-ui), and a one-off job that creates the `wiki.edits.raw` topic:
+`docker-compose.yml` runs a single Kafka 4.1 node, [Kafka UI](https://github.com/kafbat/kafka-ui), and a one-off job that creates the topics:
 
 ```sh
 docker compose up -d       # Kafka on localhost:9092, Kafka UI at http://localhost:8080
@@ -23,6 +23,9 @@ Wikimedia recent-changes stream ──SSE──► cmd/producer ──Watermill�
                                                                                   │
                                                                                   ▼
                                                                      cmd/consumer × N (one consumer group)
+                                                                                  │ records that can never be processed
+                                                                                  ▼
+                                                                     Kafka topic wiki.edits.dlq
 ```
 
 `cmd/producer` reads Wikimedia's [EventStreams](https://stream.wikimedia.org/?doc) feed (Server-Sent Events), skips Wikimedia's canary test events, and publishes each edit to Kafka.
@@ -58,10 +61,15 @@ The consumer acknowledges a record only after handling it, so a crash can repeat
 ### Retries that keep the order
 The consumer runs on Watermill's Router, with middleware that retries a failed record up to 3 times with exponential backoff and turns panics into ordinary errors, so they're retried too. Each partition has only one record in progress at a time: partitions run in parallel, but a record being retried holds back the ones behind it, so order within a partition is kept.
 
-The trade-off is that a record that *always* fails blocks its partition, including other wikis that share it.
+The trade-off is that a record that keeps failing for a temporary reason blocks its partition, including other wikis that share it, until the failure clears.
+
+### Dead-letter only what can never succeed
+Records that can never be processed, such as malformed JSON or an event with no wiki, skip the retries and go to the `wiki.edits.dlq` topic, so their partition can carry on. Each copy keeps the original key, payload and headers, plus headers with the error and the source partition and offset.
+
+Every other failure is treated as temporary and keeps its partition waiting. If a dependency such as a database goes down, every record fails, but none of them is bad: sending them all to the dead-letter topic would empty the main topic into it. Kafka keeps the records, so waiting is safe; the lag grows during the outage, and the consumer catches up in order afterwards.
 
 ## Known gaps (next steps)
-- A record that keeps failing after its retries is redelivered forever. Next: move it to a dead-letter topic so the partition can continue.
 - Record timestamps are publish time, not the edit's time. The producer isn't idempotent and doesn't compress.
-- The consumer only prints edits, and it skips malformed records instead of keeping them for inspection.
+- The consumer only prints edits.
+- Nothing alerts when a record reaches the dead-letter topic, and there's no tool to replay records from it.
 - If the Wikimedia connection drops, the producer exits instead of reconnecting.

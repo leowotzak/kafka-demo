@@ -47,8 +47,13 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
           --create --if-not-exists --topic wiki.edits.raw \
           --partitions 6 --replication-factor 1
+        # Records the consumer can never process. 1 partition is plenty for the
+        # low volume; kept 30 days so there's time to look at them.
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
-          --describe --topic wiki.edits.raw
+          --create --if-not-exists --topic wiki.edits.dlq \
+          --partitions 1 --replication-factor 1 --config retention.ms=2592000000
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
+          --describe --topic wiki.edits.raw,wiki.edits.dlq
     restart: "no"
 
   kafka-ui:
