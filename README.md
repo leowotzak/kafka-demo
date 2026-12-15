@@ -50,10 +50,16 @@ The trade-off is **hot partitions**: traffic is heavily skewed, and one wiki's e
 The Watermill message ID (stored in the `_watermill_message_uuid` header) is the event's `meta.id`, not a random UUID. If the same edit is ever published twice, both copies carry the same ID, though they get different offsets. Kafka delivers at least once, so duplicates are expected; a stable ID is what lets consumers detect them.
 
 ### Routing data in headers
-`server_name` (the wiki) and `type` (edit, new, log, categorize) are sent as headers, so consumers can filter or route without parsing the JSON.
+`server_name` (the wiki), `type` (edit, new, log, categorize) and `event_time` (when the edit happened) are sent as headers, so consumers can filter or route without parsing the JSON.
+
+### Durable, duplicate-free writes
+The producer waits for every in-sync replica to have a record (`acks=all`) before treating it as written, and is idempotent: Kafka discards a batch it has already stored, so retrying after a lost reply can't create a duplicate. That covers the producer's own retries; duplicates from other causes are left to the stable message ID. Batches are compressed with zstd, and consumers decompress them automatically.
+
+### Records carry the edit's time
+Each record's Kafka timestamp is when the edit happened, not when it was published. Time-based retention, seeking by time and per-minute counts then follow the edits themselves, even if publishing is delayed.
 
 ### Synchronous publishing, for now
-Watermill's Kafka publisher waits for the broker to confirm each message before the next is read from the stream. A `nil` error means the edit is stored, and a failed publish stops the producer instead of silently dropping events. The cost is one round trip per message and no batching. That's fine against a local broker, but it would fall behind on a slow network.
+Watermill's Kafka publisher waits for the broker to confirm each message before the next is read from the stream. A `nil` error means the edit is stored, and a failed publish stops the producer instead of silently dropping events. The cost is one round trip per message, and every batch holds a single record, which also limits how well compression works. That's fine against a local broker, but it would fall behind on a slow network.
 
 ### At-least-once consumption
 The consumer acknowledges a record only after handling it, so a crash can repeat records but not lose them. Acknowledged offsets are committed once a second, so a crash repeats at most about the last second of work. Anything that stores results therefore has to tolerate duplicates.
@@ -69,7 +75,6 @@ Records that can never be processed, such as malformed JSON or an event with no 
 Every other failure is treated as temporary and keeps its partition waiting. If a dependency such as a database goes down, every record fails, but none of them is bad: sending them all to the dead-letter topic would empty the main topic into it. Kafka keeps the records, so waiting is safe; the lag grows during the outage, and the consumer catches up in order afterwards.
 
 ## Known gaps (next steps)
-- Record timestamps are publish time, not the edit's time. The producer isn't idempotent and doesn't compress.
 - The consumer only prints edits.
 - Nothing alerts when a record reaches the dead-letter topic, and there's no tool to replay records from it.
 - If the Wikimedia connection drops, the producer exits instead of reconnecting.

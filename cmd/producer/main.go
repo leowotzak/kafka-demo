@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/IBM/sarama"
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill-kafka/v3/pkg/kafka"
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -39,17 +40,35 @@ func main() {
 		brokers = "localhost:9092" // the HOST listener from docker-compose.yml
 	}
 
+	// Start from Watermill's settings (which make Publish wait for Kafka's
+	// reply) and make delivery stricter.
+	config := kafka.DefaultSaramaSyncPublisherConfig()
+	// acks=all: Kafka confirms a write only once every in-sync replica has it.
+	// The default, acks=1, confirms as soon as the partition leader has it.
+	config.Producer.RequiredAcks = sarama.WaitForAll
+	// Idempotent: Kafka discards a batch it has already written, so a retry
+	// after a lost reply can't create a duplicate. Sarama requires acks=all and
+	// one request in flight at a time, so a retried batch can't land after a
+	// later one.
+	config.Producer.Idempotent = true
+	config.Net.MaxOpenRequests = 1
+	// Compress each batch. Kafka stores it compressed, and consumers decompress.
+	config.Producer.Compression = sarama.CompressionZSTD
+
 	publisher, err := kafka.NewPublisher(
 		kafka.PublisherConfig{
-			Brokers: strings.Split(brokers, ","),
+			Brokers:               strings.Split(brokers, ","),
+			OverwriteSaramaConfig: config,
 			// Key every record by its wiki (e.g. "en.wikipedia.org"). Kafka sends
 			// all records with the same key to the same partition, so each wiki's
 			// edits stay in order.
-			Marshaler: kafka.NewWithPartitioningMarshaler(
-				func(topic string, msg *message.Message) (string, error) {
-					return msg.Metadata.Get("server_name"), nil
-				},
-			),
+			Marshaler: eventTimeMarshaler{
+				kafka.NewWithPartitioningMarshaler(
+					func(topic string, msg *message.Message) (string, error) {
+						return msg.Metadata.Get("server_name"), nil
+					},
+				),
+			},
 		},
 		watermill.NewSlogLogger(slog.Default()),
 	)
@@ -74,6 +93,7 @@ func main() {
 		msg := message.NewMessage(ev.Meta.ID, raw)
 		msg.Metadata.Set("server_name", ev.ServerName)
 		msg.Metadata.Set("type", ev.Type)
+		msg.Metadata.Set("event_time", ev.Meta.DT.Format(time.RFC3339Nano))
 
 		// Publish blocks until Kafka confirms it stored the message.
 		if err := publisher.Publish(topic, msg); err != nil {
@@ -100,4 +120,22 @@ func logProgress(ctx context.Context, published *atomic.Int64) {
 			log.Printf("published %d events to %s", published.Load(), topic)
 		}
 	}
+}
+
+// eventTimeMarshaler sets each record's Kafka timestamp to when the edit
+// happened (the "event_time" metadata), instead of when it was published.
+// Retention, seeking by time and per-minute counts then follow edit time.
+type eventTimeMarshaler struct {
+	kafka.Marshaler
+}
+
+func (m eventTimeMarshaler) Marshal(topic string, msg *message.Message) (*sarama.ProducerMessage, error) {
+	record, err := m.Marshaler.Marshal(topic, msg)
+	if err != nil {
+		return nil, err
+	}
+	if t, err := time.Parse(time.RFC3339Nano, msg.Metadata.Get("event_time")); err == nil {
+		record.Timestamp = t
+	}
+	return record, nil
 }
