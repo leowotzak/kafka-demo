@@ -1,5 +1,6 @@
 // Command consumer reads Wikipedia edits from Kafka as part of a consumer
-// group. Run several at once and Kafka splits the partitions between them.
+// group and stores them in Postgres. Run several at once and Kafka splits the
+// partitions between them.
 package main
 
 import (
@@ -10,7 +11,6 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
-	"math/rand/v2"
 	"os"
 	"os/signal"
 	"strconv"
@@ -24,6 +24,7 @@ import (
 	"github.com/ThreeDotsLabs/watermill-kafka/v3/pkg/kafka"
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/ThreeDotsLabs/watermill/message/router/middleware"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/leowotzak/kafka-demo/internal/wiki"
 )
@@ -34,9 +35,8 @@ const (
 )
 
 func main() {
-	group := flag.String("group", "wiki-printer", "consumer group to join")
-	delay := flag.Duration("delay", 0, "pretend each edit takes this long to process")
-	failRate := flag.Float64("fail", 0, "chance (0 to 1) that an attempt to process an edit fails")
+	group := flag.String("group", "wiki-sink", "consumer group to join")
+	delay := flag.Duration("delay", 0, "extra time to spend on each edit, to make the consumer fall behind")
 	flag.Parse()
 
 	// Ctrl-C, or SIGTERM from tools like Docker, starts a clean shutdown.
@@ -48,6 +48,23 @@ func main() {
 	brokers := os.Getenv("KAFKA_BROKERS")
 	if brokers == "" {
 		brokers = "localhost:9092"
+	}
+
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		databaseURL = "postgres://kafka_demo:kafka_demo@localhost:5433/kafka_demo" // from docker-compose.yml
+	}
+	db, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		log.Fatalf("connect to Postgres: %v", err)
+	}
+	defer db.Close()
+	// Fail fast at startup if Postgres isn't running. Once running, an outage
+	// is retried instead, so partitions wait for it to come back.
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := db.Ping(pingCtx); err != nil {
+		log.Fatalf("connect to Postgres at %s (is it running? docker compose up -d): %v", databaseURL, err)
 	}
 
 	// A group with no committed offsets starts at the oldest record. The
@@ -121,18 +138,33 @@ func main() {
 		middleware.Recoverer,
 	)
 
-	var processed atomic.Int64
+	var stored, alreadyStored atomic.Int64
 
 	// The router acks the record when the handler returns nil or the record was
 	// dead-lettered, and nacks it when any other error is left over.
-	router.AddConsumerHandler("print-edits", topic, subscriber, func(msg *message.Message) error {
-		if err := simulateWork(msg, *delay, *failRate); err != nil {
+	router.AddConsumerHandler("store-edits", topic, subscriber, func(msg *message.Message) error {
+		ev, err := decodeEdit(msg)
+		if err != nil {
 			return err
 		}
-		if err := printEdit(msg); err != nil {
+		if err := slowDown(msg, *delay); err != nil {
 			return err
 		}
-		processed.Add(1)
+		inserted, err := storeEdit(msg.Context(), db, ev)
+		if err != nil {
+			return err // temporary: retried, and the partition waits
+		}
+
+		note := ""
+		if inserted {
+			stored.Add(1)
+		} else {
+			alreadyStored.Add(1)
+			note = "  [already stored, skipped]"
+		}
+		partition, _ := kafka.MessagePartitionFromCtx(msg.Context())
+		offset, _ := kafka.MessagePartitionOffsetFromCtx(msg.Context())
+		fmt.Printf("p%d @%-6d %-22s %s (%s)%s\n", partition, offset, ev.ServerName, ev.Title, ev.User, note)
 		return nil
 	})
 
@@ -140,40 +172,55 @@ func main() {
 	if err := router.Run(ctx); err != nil {
 		log.Fatalf("run router: %v", err)
 	}
-	log.Printf("stopped after processing %d records", processed.Load())
+	log.Printf("stopped: %d edits stored, %d already stored and skipped", stored.Load(), alreadyStored.Load())
 }
 
-// printEdit is the consumer's actual work.
-func printEdit(msg *message.Message) error {
-	partition, _ := kafka.MessagePartitionFromCtx(msg.Context())
-	offset, _ := kafka.MessagePartitionOffsetFromCtx(msg.Context())
-
+// decodeEdit parses a record into an edit. A record that can't be parsed or
+// lacks a required field will never work, so that's a permanent error.
+func decodeEdit(msg *message.Message) (wiki.Event, error) {
 	var ev wiki.Event
 	if err := json.Unmarshal(msg.Payload, &ev); err != nil {
-		return permanent(msg, fmt.Errorf("malformed JSON: %w", err))
+		return ev, permanent(msg, fmt.Errorf("malformed JSON: %w", err))
 	}
-	if ev.ServerName == "" {
-		return permanent(msg, errors.New("missing server_name"))
+	switch {
+	case ev.ServerName == "":
+		return ev, permanent(msg, errors.New("missing server_name"))
+	case ev.Meta.ID == "":
+		return ev, permanent(msg, errors.New("missing meta.id"))
+	case ev.Meta.DT.IsZero():
+		return ev, permanent(msg, errors.New("missing meta.dt"))
 	}
-	fmt.Printf("p%d @%-6d %-22s %s (%s)\n", partition, offset, ev.ServerName, ev.Title, ev.User)
-	return nil
+	return ev, nil
 }
 
-// simulateWork stands in for slow, unreliable work such as a database write.
-// It stops early on shutdown, leaving the record unacked so that it's
-// delivered again later.
-func simulateWork(msg *message.Message, delay time.Duration, failRate float64) error {
+// storeEdit inserts the edit and reports whether a new row was written.
+//
+// ON CONFLICT DO NOTHING makes it idempotent: Kafka can deliver a record more
+// than once (after a crash, or a rebalance before the offset was committed),
+// and the second insert of the same event ID simply does nothing.
+func storeEdit(ctx context.Context, db *pgxpool.Pool, ev wiki.Event) (bool, error) {
+	result, err := db.Exec(ctx, `
+		INSERT INTO edits (event_id, wiki, type, title, user_name, bot, edited_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (event_id) DO NOTHING`,
+		ev.Meta.ID, ev.ServerName, ev.Type, ev.Title, ev.User, ev.Bot, ev.Meta.DT,
+	)
+	if err != nil {
+		return false, fmt.Errorf("store edit %s: %w", ev.Meta.ID, err)
+	}
+	return result.RowsAffected() == 1, nil
+}
+
+// slowDown waits for delay (the -delay flag), so experiments can make the
+// consumer fall behind. It stops early on shutdown, leaving the record
+// unacked so that it's delivered again later.
+func slowDown(msg *message.Message, delay time.Duration) error {
 	select {
 	case <-msg.Context().Done():
 		return msg.Context().Err()
 	case <-time.After(delay):
+		return nil
 	}
-	if rand.Float64() < failRate {
-		partition, _ := kafka.MessagePartitionFromCtx(msg.Context())
-		offset, _ := kafka.MessagePartitionOffsetFromCtx(msg.Context())
-		return fmt.Errorf("simulated failure at p%d @%d", partition, offset)
-	}
-	return nil
 }
 
 // permanentError marks an error that retrying can never fix, such as a
@@ -190,6 +237,9 @@ func permanent(msg *message.Message, err error) error {
 	offset, _ := kafka.MessagePartitionOffsetFromCtx(msg.Context())
 	msg.Metadata.Set("source_partition", strconv.Itoa(int(partition)))
 	msg.Metadata.Set("source_offset", strconv.FormatInt(offset, 10))
+	// The dead-letter middleware handles the error without logging it, so say
+	// so here; otherwise a record would leave the topic silently.
+	log.Printf("sending record at p%d @%d to %s: %v", partition, offset, dlqTopic, err)
 	return permanentError{err}
 }
 

@@ -56,6 +56,25 @@ services:
           --describe --topic wiki.edits.raw,wiki.edits.dlq
     restart: "no"
 
+  # Where the consumer stores edits. Data isn't persisted, like Kafka's.
+  postgres:
+    image: postgres:17
+    container_name: postgres
+    ports:
+      - "5433:5432" # 5433 on the host, to avoid clashing with a local Postgres
+    environment:
+      POSTGRES_USER: kafka_demo
+      POSTGRES_PASSWORD: kafka_demo # local development only
+      POSTGRES_DB: kafka_demo
+    volumes:
+      # Files in this folder run once, when the database is first created.
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kafka_demo -d kafka_demo"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   kafka-ui:
     image: ghcr.io/kafbat/kafka-ui:latest
     container_name: kafka-ui

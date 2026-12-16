@@ -2,12 +2,12 @@
 
 A real-time pipeline that streams live Wikipedia edits through Kafka, built in Go with [Watermill](https://watermill.io).
 
-## Local Kafka
+## Running locally
 
-`docker-compose.yml` runs a single Kafka 4.1 node, [Kafka UI](https://github.com/kafbat/kafka-ui), and a one-off job that creates the topics:
+`docker-compose.yml` runs a single Kafka 4.1 node, [Kafka UI](https://github.com/kafbat/kafka-ui), Postgres, and a one-off job that creates the topics:
 
 ```sh
-docker compose up -d       # Kafka on localhost:9092, Kafka UI at http://localhost:8080
+docker compose up -d       # Kafka on localhost:9092, Kafka UI at http://localhost:8080, Postgres on localhost:5433
 docker compose down        # stop and wipe all data (nothing is persisted)
 ```
 
@@ -22,7 +22,7 @@ Wikimedia recent-changes stream ──SSE──► cmd/producer ──Watermill�
 (every edit on every wiki)               (Go)                        (6 partitions, keyed by wiki)
                                                                                   │
                                                                                   ▼
-                                                                     cmd/consumer × N (one consumer group)
+                                                                     cmd/consumer × N (one consumer group) ──► Postgres table edits
                                                                                   │ records that can never be processed
                                                                                   ▼
                                                                      Kafka topic wiki.edits.dlq
@@ -34,7 +34,13 @@ With Kafka running (see above), start it with `go run ./cmd/producer`. It logs a
 
 Watch the messages arrive in Kafka UI under **Topics → wiki.edits.raw → Messages**.
 
-`cmd/consumer` reads the edits back as part of a consumer group and prints them. Run `go run ./cmd/consumer` in several terminals and Kafka splits the 6 partitions between them; stop one and its partitions move to the others. Add `-delay 200ms` to simulate slow processing and watch the lag grow in Kafka UI under **Consumers**, or `-fail 0.2` to make 20% of attempts fail and watch them being retried.
+`cmd/consumer` reads the edits back as part of a consumer group, stores each one in the Postgres table `edits` (created by `db/schema.sql`), and prints it. Run `go run ./cmd/consumer` in several terminals and Kafka splits the 6 partitions between them; stop one and its partitions move to the others. Add `-delay 200ms` to slow it down and watch the lag grow in Kafka UI under **Consumers**.
+
+To see an outage, run `docker compose stop postgres` while edits are flowing: the consumer retries and its partitions wait, with nothing lost or dead-lettered. After `docker compose start postgres`, it catches up in order.
+
+```sh
+docker exec postgres psql -U kafka_demo -d kafka_demo -c 'select wiki, count(*) from edits group by wiki order by 2 desc limit 5'
+```
 
 ## Design decisions
 
@@ -64,6 +70,9 @@ Watermill's Kafka publisher waits for the broker to confirm each message before 
 ### At-least-once consumption
 The consumer acknowledges a record only after handling it, so a crash can repeat records but not lose them. Acknowledged offsets are committed once a second, so a crash repeats at most about the last second of work. Anything that stores results therefore has to tolerate duplicates.
 
+### Idempotent writes: each edit stored once
+The `edits` table's primary key is the event ID, and the consumer inserts with `ON CONFLICT (event_id) DO NOTHING`. When Kafka delivers a record a second time, after a crash or a rebalance before the offset was committed, the insert does nothing, so each edit ends up stored exactly once. At-least-once delivery plus idempotent writes gives effectively-once results. The consumer writes before acknowledging; the other way round, a crash between the two would lose the edit.
+
 ### Retries that keep the order
 The consumer runs on Watermill's Router, with middleware that retries a failed record up to 3 times with exponential backoff and turns panics into ordinary errors, so they're retried too. Each partition has only one record in progress at a time: partitions run in parallel, but a record being retried holds back the ones behind it, so order within a partition is kept.
 
@@ -75,6 +84,5 @@ Records that can never be processed, such as malformed JSON or an event with no 
 Every other failure is treated as temporary and keeps its partition waiting. If a dependency such as a database goes down, every record fails, but none of them is bad: sending them all to the dead-letter topic would empty the main topic into it. Kafka keeps the records, so waiting is safe; the lag grows during the outage, and the consumer catches up in order afterwards.
 
 ## Known gaps (next steps)
-- The consumer only prints edits.
 - Nothing alerts when a record reaches the dead-letter topic, and there's no tool to replay records from it.
 - If the Wikimedia connection drops, the producer exits instead of reconnecting.
