@@ -1,5 +1,4 @@
--- One row per Wikipedia edit. Runs once, when the Postgres container starts
--- with an empty database.
+-- One row per Wikipedia edit.
 CREATE TABLE edits (
     -- Wikimedia's event ID (meta.id). The primary key is what makes writes
     -- idempotent: a record delivered twice can't create a second row.
@@ -11,3 +10,7 @@ CREATE TABLE edits (
     bot        BOOLEAN     NOT NULL,
     edited_at  TIMESTAMPTZ NOT NULL
 );
+
+---- create above / drop below ----
+
+DROP TABLE edits;

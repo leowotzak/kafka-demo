@@ -26,6 +26,7 @@ import (
 	"github.com/ThreeDotsLabs/watermill/message/router/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/leowotzak/kafka-demo/internal/postgres"
 	"github.com/leowotzak/kafka-demo/internal/wiki"
 )
 
@@ -65,6 +66,9 @@ func main() {
 	defer cancel()
 	if err := db.Ping(pingCtx); err != nil {
 		log.Fatalf("connect to Postgres at %s (is it running? docker compose up -d): %v", databaseURL, err)
+	}
+	if err := postgres.Migrate(ctx, db); err != nil {
+		log.Fatalf("migrate database: %v", err)
 	}
 
 	// A group with no committed offsets starts at the oldest record. The

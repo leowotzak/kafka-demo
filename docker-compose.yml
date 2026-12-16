@@ -66,9 +66,7 @@ services:
       POSTGRES_USER: kafka_demo
       POSTGRES_PASSWORD: kafka_demo # local development only
       POSTGRES_DB: kafka_demo
-    volumes:
-      # Files in this folder run once, when the database is first created.
-      - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    # No schema here: the consumer applies internal/postgres/migrations at startup.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U kafka_demo -d kafka_demo"]
       interval: 5s

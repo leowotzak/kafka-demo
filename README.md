@@ -34,7 +34,7 @@ With Kafka running (see above), start it with `go run ./cmd/producer`. It logs a
 
 Watch the messages arrive in Kafka UI under **Topics → wiki.edits.raw → Messages**.
 
-`cmd/consumer` reads the edits back as part of a consumer group, stores each one in the Postgres table `edits` (created by `db/schema.sql`), and prints it. Run `go run ./cmd/consumer` in several terminals and Kafka splits the 6 partitions between them; stop one and its partitions move to the others. Add `-delay 200ms` to slow it down and watch the lag grow in Kafka UI under **Consumers**.
+`cmd/consumer` reads the edits back as part of a consumer group, stores each one in the Postgres table `edits` (created at startup from the migrations in `internal/postgres/migrations`), and prints it. Run `go run ./cmd/consumer` in several terminals and Kafka splits the 6 partitions between them; stop one and its partitions move to the others. Add `-delay 200ms` to slow it down and watch the lag grow in Kafka UI under **Consumers**.
 
 To see an outage, run `docker compose stop postgres` while edits are flowing: the consumer retries and its partitions wait, with nothing lost or dead-lettered. After `docker compose start postgres`, it catches up in order.
 
