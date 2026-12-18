@@ -1,0 +1,11 @@
+# Protobuf schemas live in proto/. `buf lint` checks style, and
+# `buf breaking` checks that a change doesn't break existing readers.
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

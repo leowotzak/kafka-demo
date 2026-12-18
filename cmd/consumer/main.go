@@ -25,7 +25,9 @@ import (
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/ThreeDotsLabs/watermill/message/router/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/protobuf/proto"
 
+	wikiv1 "github.com/leowotzak/kafka-demo/gen/wiki/v1"
 	"github.com/leowotzak/kafka-demo/internal/postgres"
 	"github.com/leowotzak/kafka-demo/internal/wiki"
 )
@@ -168,7 +170,11 @@ func main() {
 		}
 		partition, _ := kafka.MessagePartitionFromCtx(msg.Context())
 		offset, _ := kafka.MessagePartitionOffsetFromCtx(msg.Context())
-		fmt.Printf("p%d @%-6d %-22s %s (%s)%s\n", partition, offset, ev.ServerName, ev.Title, ev.User, note)
+		size := ""
+		if ev.LengthChange != nil { // not set in v1 records or for log events
+			size = fmt.Sprintf(" %+d bytes", ev.GetLengthChange())
+		}
+		fmt.Printf("p%d @%-6d %-22s %s (%s)%s%s\n", partition, offset, ev.GetWiki(), ev.GetTitle(), ev.GetUser(), size, note)
 		return nil
 	})
 
@@ -181,18 +187,34 @@ func main() {
 
 // decodeEdit parses a record into an edit. A record that can't be parsed or
 // lacks a required field will never work, so that's a permanent error.
-func decodeEdit(msg *message.Message) (wiki.Event, error) {
-	var ev wiki.Event
-	if err := json.Unmarshal(msg.Payload, &ev); err != nil {
-		return ev, permanent(msg, fmt.Errorf("malformed JSON: %w", err))
+func decodeEdit(msg *message.Message) (*wikiv1.Edit, error) {
+	var ev *wikiv1.Edit
+	switch contentType := msg.Metadata.Get("content_type"); contentType {
+	case wiki.ContentType:
+		ev = &wikiv1.Edit{}
+		if err := proto.Unmarshal(msg.Payload, ev); err != nil {
+			return nil, permanent(msg, fmt.Errorf("malformed Protobuf: %w", err))
+		}
+	case "":
+		// Written before the switch to Protobuf: Wikimedia's original JSON.
+		var raw wiki.Event
+		if err := json.Unmarshal(msg.Payload, &raw); err != nil {
+			return nil, permanent(msg, fmt.Errorf("malformed JSON: %w", err))
+		}
+		ev = raw.Proto()
+	default:
+		return nil, permanent(msg, fmt.Errorf("unknown content_type %q", contentType))
 	}
+
+	// Protobuf has no required fields: a missing field just reads as its zero
+	// value, so check the ones this consumer can't do without.
 	switch {
-	case ev.ServerName == "":
-		return ev, permanent(msg, errors.New("missing server_name"))
-	case ev.Meta.ID == "":
-		return ev, permanent(msg, errors.New("missing meta.id"))
-	case ev.Meta.DT.IsZero():
-		return ev, permanent(msg, errors.New("missing meta.dt"))
+	case ev.GetWiki() == "":
+		return nil, permanent(msg, errors.New("missing wiki"))
+	case ev.GetEventId() == "":
+		return nil, permanent(msg, errors.New("missing event ID"))
+	case ev.GetEditedAt() == nil || ev.GetEditedAt().AsTime().IsZero():
+		return nil, permanent(msg, errors.New("missing edit time"))
 	}
 	return ev, nil
 }
@@ -202,15 +224,15 @@ func decodeEdit(msg *message.Message) (wiki.Event, error) {
 // ON CONFLICT DO NOTHING makes it idempotent: Kafka can deliver a record more
 // than once (after a crash, or a rebalance before the offset was committed),
 // and the second insert of the same event ID simply does nothing.
-func storeEdit(ctx context.Context, db *pgxpool.Pool, ev wiki.Event) (bool, error) {
+func storeEdit(ctx context.Context, db *pgxpool.Pool, ev *wikiv1.Edit) (bool, error) {
 	result, err := db.Exec(ctx, `
 		INSERT INTO edits (event_id, wiki, type, title, user_name, bot, edited_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (event_id) DO NOTHING`,
-		ev.Meta.ID, ev.ServerName, ev.Type, ev.Title, ev.User, ev.Bot, ev.Meta.DT,
+		ev.GetEventId(), ev.GetWiki(), ev.GetType(), ev.GetTitle(), ev.GetUser(), ev.GetBot(), ev.GetEditedAt().AsTime(),
 	)
 	if err != nil {
-		return false, fmt.Errorf("store edit %s: %w", ev.Meta.ID, err)
+		return false, fmt.Errorf("store edit %s: %w", ev.GetEventId(), err)
 	}
 	return result.RowsAffected() == 1, nil
 }

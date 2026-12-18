@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package wiki.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/leowotzak/kafka-demo/gen/wiki/v1;wikiv1";
+
+// Edit is one change to a Wikimedia wiki: the value of each record in the
+// wiki.edits.raw topic.
+//
+// Changing this message safely:
+//   - Never change a field's number or type, and never reuse a number.
+//   - To remove a field, delete it and add its number and name to `reserved`.
+//   - New fields get new numbers. Readers built before the change skip them.
+// `buf breaking` checks these rules.
+message Edit {
+  // Wikimedia's ID for the event (meta.id). Unique per edit.
+  string event_id = 1;
+  // The wiki, e.g. "en.wikipedia.org". Also the record's key.
+  string wiki = 2;
+  // "edit", "new", "log" or "categorize".
+  string type = 3;
+  string title = 4;
+  string user = 5;
+  bool bot = 6;
+  // When the edit happened (meta.dt).
+  google.protobuf.Timestamp edited_at = 7;
+
+  // Added in v2. How many bytes the edit added to the page (negative when it
+  // removed text). Not set for changes without a size, such as log events,
+  // and not set in records written before v2. `optional` makes "not set"
+  // distinguishable from 0.
+  optional int64 length_change = 8;
+}

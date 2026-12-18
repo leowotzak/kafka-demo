@@ -1,0 +1,6 @@
+# `buf generate` writes Go code for the schemas into gen/.
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: gen
+    opt: paths=source_relative

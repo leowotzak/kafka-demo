@@ -12,6 +12,14 @@ type Event struct {
 	User       string `json:"user"`
 	Bot        bool   `json:"bot"`
 	ServerName string `json:"server_name"` // e.g. en.wikipedia.org
+	Length     Length `json:"length"`      // page size before and after; absent for log events
+}
+
+// Length is a page's size in bytes before and after the change. Old is absent
+// for a new page, and both are absent for changes like log events.
+type Length struct {
+	Old *int64 `json:"old"`
+	New *int64 `json:"new"`
 }
 
 type Meta struct {

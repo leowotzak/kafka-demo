@@ -16,6 +16,7 @@ import (
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill-kafka/v3/pkg/kafka"
 	"github.com/ThreeDotsLabs/watermill/message"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/leowotzak/kafka-demo/internal/wiki"
 )
@@ -80,7 +81,7 @@ func main() {
 	var published atomic.Int64
 	go logProgress(ctx, &published)
 
-	err = wiki.Stream(ctx, userAgent, func(ev wiki.Event, raw []byte) error {
+	err = wiki.Stream(ctx, userAgent, func(ev wiki.Event, _ []byte) error {
 		if ev.ServerName == "" {
 			// An empty key still hashes to a partition, so it would quietly
 			// pile unrelated events together. Skip it instead.
@@ -88,9 +89,17 @@ func main() {
 			return nil
 		}
 
+		// The value is our own wiki.v1.Edit message (proto/wiki/v1/edit.proto),
+		// not Wikimedia's JSON: consumers depend on a schema we control.
+		payload, err := proto.Marshal(ev.Proto())
+		if err != nil {
+			return err
+		}
+
 		// The event's own ID becomes the message ID, so the same edit always
 		// has the same ID, even if it's ever published twice.
-		msg := message.NewMessage(ev.Meta.ID, raw)
+		msg := message.NewMessage(ev.Meta.ID, payload)
+		msg.Metadata.Set("content_type", wiki.ContentType)
 		msg.Metadata.Set("server_name", ev.ServerName)
 		msg.Metadata.Set("type", ev.Type)
 		msg.Metadata.Set("event_time", ev.Meta.DT.Format(time.RFC3339Nano))

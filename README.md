@@ -28,11 +28,11 @@ Wikimedia recent-changes stream ──SSE──► cmd/producer ──Watermill�
                                                                      Kafka topic wiki.edits.dlq
 ```
 
-`cmd/producer` reads Wikimedia's [EventStreams](https://stream.wikimedia.org/?doc) feed (Server-Sent Events), skips Wikimedia's canary test events, and publishes each edit to Kafka.
+`cmd/producer` reads Wikimedia's [EventStreams](https://stream.wikimedia.org/?doc) feed (Server-Sent Events), skips Wikimedia's canary test events, and publishes each edit to Kafka as a Protobuf message.
 
 With Kafka running (see above), start it with `go run ./cmd/producer`. It logs a published count every 5 seconds; Ctrl-C stops it.
 
-Watch the messages arrive in Kafka UI under **Topics → wiki.edits.raw → Messages**.
+Watch the messages arrive in Kafka UI under **Topics → wiki.edits.raw → Messages**. Keys and headers are readable there; values are Protobuf, so they show as binary.
 
 `cmd/consumer` reads the edits back as part of a consumer group, stores each one in the Postgres table `edits` (created at startup from the migrations in `internal/postgres/migrations`), and prints it. Run `go run ./cmd/consumer` in several terminals and Kafka splits the 6 partitions between them; stop one and its partitions move to the others. Add `-delay 200ms` to slow it down and watch the lag grow in Kafka UI under **Consumers**.
 
@@ -56,7 +56,14 @@ The trade-off is **hot partitions**: traffic is heavily skewed, and one wiki's e
 The Watermill message ID (stored in the `_watermill_message_uuid` header) is the event's `meta.id`, not a random UUID. If the same edit is ever published twice, both copies carry the same ID, though they get different offsets. Kafka delivers at least once, so duplicates are expected; a stable ID is what lets consumers detect them.
 
 ### Routing data in headers
-`server_name` (the wiki), `type` (edit, new, log, categorize) and `event_time` (when the edit happened) are sent as headers, so consumers can filter or route without parsing the JSON.
+`server_name` (the wiki), `type` (edit, new, log, categorize) and `event_time` (when the edit happened) are sent as headers, so consumers can filter or route without decoding the value.
+
+### Our own Protobuf schema, not Wikimedia's JSON
+Each record's value is a `wiki.v1.Edit` message defined in `proto/wiki/v1/edit.proto`, with a `content_type` header naming it. Consumers depend on a contract this project controls: only the producer knows Wikimedia's format, so a change there doesn't ripple through every consumer. The cost is that fields left out of the schema are no longer passed on.
+
+The schema only changes in compatible ways: new fields get new numbers, and existing numbers and types never change. Consumers built against an older version skip fields they don't know, and newer consumers see missing fields as unset. `buf breaking` checks a change against the last committed schema. Records written before the switch still hold JSON; the consumer reads both.
+
+Regenerate the Go code in `gen/` after editing the schema with `buf lint && buf generate` ([buf](https://buf.build) and `protoc-gen-go` required).
 
 ### Durable, duplicate-free writes
 The producer waits for every in-sync replica to have a record (`acks=all`) before treating it as written, and is idempotent: Kafka discards a batch it has already stored, so retrying after a lost reply can't create a duplicate. That covers the producer's own retries; duplicates from other causes are left to the stable message ID. Batches are compressed with zstd, and consumers decompress them automatically.
@@ -79,7 +86,7 @@ The consumer runs on Watermill's Router, with middleware that retries a failed r
 The trade-off is that a record that keeps failing for a temporary reason blocks its partition, including other wikis that share it, until the failure clears.
 
 ### Dead-letter only what can never succeed
-Records that can never be processed, such as malformed JSON or an event with no wiki, skip the retries and go to the `wiki.edits.dlq` topic, so their partition can carry on. Each copy keeps the original key, payload and headers, plus headers with the error and the source partition and offset.
+Records that can never be processed, such as a malformed value or an event with no wiki, skip the retries and go to the `wiki.edits.dlq` topic, so their partition can carry on. Each copy keeps the original key, payload and headers, plus headers with the error and the source partition and offset.
 
 Every other failure is treated as temporary and keeps its partition waiting. If a dependency such as a database goes down, every record fails, but none of them is bad: sending them all to the dead-letter topic would empty the main topic into it. Kafka keeps the records, so waiting is safe; the lag grows during the outage, and the consumer catches up in order afterwards.
 
