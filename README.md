@@ -26,6 +26,9 @@ Wikimedia recent-changes stream ──SSE──► cmd/producer ──Watermill�
                                                                                   │ records that can never be processed
                                                                                   ▼
                                                                      Kafka topic wiki.edits.dlq
+
+Kafka topic wiki.edits.raw ──► cmd/counter (its own consumer group) ──► Kafka topic wiki.edits.by-domain
+                               (counts kept in Postgres)                (compacted: latest count per wiki)
 ```
 
 `cmd/producer` reads Wikimedia's [EventStreams](https://stream.wikimedia.org/?doc) feed (Server-Sent Events), skips Wikimedia's canary test events, and publishes each edit to Kafka as a Protobuf message.
@@ -40,6 +43,13 @@ To see an outage, run `docker compose stop postgres` while edits are flowing: th
 
 ```sh
 docker exec postgres psql -U kafka_demo -d kafka_demo -c 'select wiki, count(*) from edits group by wiki order by 2 desc limit 5'
+```
+
+`cmd/counter` counts edits per wiki per minute and publishes each wiki's latest count to the compacted topic `wiki.edits.by-domain`. Run it with `go run ./cmd/counter` next to the producer, then read the current counts:
+
+```sh
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
+  --topic wiki.edits.by-domain --from-beginning --property print.key=true
 ```
 
 ## Design decisions
@@ -79,6 +89,11 @@ The consumer acknowledges a record only after handling it, so a crash can repeat
 
 ### Idempotent writes: each edit stored once
 The `edits` table's primary key is the event ID, and the consumer inserts with `ON CONFLICT (event_id) DO NOTHING`. When Kafka delivers a record a second time, after a crash or a rebalance before the offset was committed, the insert does nothing, so each edit ends up stored exactly once. At-least-once delivery plus idempotent writes gives effectively-once results. The consumer writes before acknowledging; the other way round, a crash between the two would lose the edit.
+
+### Counting each edit once, without Kafka transactions
+Counting isn't naturally idempotent: a record delivered twice would be counted twice. Watermill doesn't support Kafka transactions, which could commit the output and the input offsets together, so the counter keeps its state in Postgres. One database transaction records the edit's event ID and adds to the count, so a repeat changes nothing and a crash can't lose counts. Transactions would avoid the database, but only for work that stays entirely within Kafka.
+
+Counts are grouped by when the edit happened, so a late record still lands in the right minute. The output topic is keyed by wiki and compacted: Kafka keeps at least the newest record per key, so a new reader gets every wiki's latest count without the full history.
 
 ### Retries that keep the order
 The consumer runs on Watermill's Router, with middleware that retries a failed record up to 3 times with exponential backoff and turns panics into ordinary errors, so they're retried too. Each partition has only one record in progress at a time: partitions run in parallel, but a record being retried holds back the ones behind it, so order within a partition is kept.

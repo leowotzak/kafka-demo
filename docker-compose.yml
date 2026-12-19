@@ -52,8 +52,17 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
           --create --if-not-exists --topic wiki.edits.dlq \
           --partitions 1 --replication-factor 1 --config retention.ms=2592000000
+        # Latest edit count per wiki, keyed by wiki. Compacted: Kafka keeps the
+        # newest record for each key and removes older ones. The other settings
+        # make compaction run within about a minute instead of hours, for a demo.
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
-          --describe --topic wiki.edits.raw,wiki.edits.dlq
+          --create --if-not-exists --topic wiki.edits.by-domain \
+          --partitions 6 --replication-factor 1 \
+          --config cleanup.policy=compact \
+          --config segment.ms=60000 \
+          --config min.cleanable.dirty.ratio=0.01
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
+          --describe --topic wiki.edits.raw,wiki.edits.dlq,wiki.edits.by-domain
     restart: "no"
 
   # Where the consumer stores edits. Data isn't persisted, like Kafka's.
