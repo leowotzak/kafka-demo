@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,7 +24,6 @@ import (
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/ThreeDotsLabs/watermill/message/router/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"google.golang.org/protobuf/proto"
 
 	wikiv1 "github.com/leowotzak/kafka-demo/gen/wiki/v1"
 	"github.com/leowotzak/kafka-demo/internal/postgres"
@@ -149,9 +147,9 @@ func main() {
 	// The router acks the record when the handler returns nil or the record was
 	// dead-lettered, and nacks it when any other error is left over.
 	router.AddConsumerHandler("store-edits", topic, subscriber, func(msg *message.Message) error {
-		ev, err := decodeEdit(msg)
+		ev, err := wiki.DecodeEdit(msg.Metadata.Get("content_type"), msg.Payload)
 		if err != nil {
-			return err
+			return permanent(msg, err)
 		}
 		if err := slowDown(msg, *delay); err != nil {
 			return err
@@ -183,40 +181,6 @@ func main() {
 		log.Fatalf("run router: %v", err)
 	}
 	log.Printf("stopped: %d edits stored, %d already stored and skipped", stored.Load(), alreadyStored.Load())
-}
-
-// decodeEdit parses a record into an edit. A record that can't be parsed or
-// lacks a required field will never work, so that's a permanent error.
-func decodeEdit(msg *message.Message) (*wikiv1.Edit, error) {
-	var ev *wikiv1.Edit
-	switch contentType := msg.Metadata.Get("content_type"); contentType {
-	case wiki.ContentType:
-		ev = &wikiv1.Edit{}
-		if err := proto.Unmarshal(msg.Payload, ev); err != nil {
-			return nil, permanent(msg, fmt.Errorf("malformed Protobuf: %w", err))
-		}
-	case "":
-		// Written before the switch to Protobuf: Wikimedia's original JSON.
-		var raw wiki.Event
-		if err := json.Unmarshal(msg.Payload, &raw); err != nil {
-			return nil, permanent(msg, fmt.Errorf("malformed JSON: %w", err))
-		}
-		ev = raw.Proto()
-	default:
-		return nil, permanent(msg, fmt.Errorf("unknown content_type %q", contentType))
-	}
-
-	// Protobuf has no required fields: a missing field just reads as its zero
-	// value, so check the ones this consumer can't do without.
-	switch {
-	case ev.GetWiki() == "":
-		return nil, permanent(msg, errors.New("missing wiki"))
-	case ev.GetEventId() == "":
-		return nil, permanent(msg, errors.New("missing event ID"))
-	case ev.GetEditedAt() == nil || ev.GetEditedAt().AsTime().IsZero():
-		return nil, permanent(msg, errors.New("missing edit time"))
-	}
-	return ev, nil
 }
 
 // storeEdit inserts the edit and reports whether a new row was written.
